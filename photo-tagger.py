@@ -541,6 +541,90 @@ def list_people(conn: sqlite3.Connection, name_people: bool = False, allow_renam
         print()
 
 
+def detect_orientation_from_ml(path: Path) -> int | None:
+    """Detect image orientation using ResNet ML model. Returns rotation needed (0, 90, 180, 270) or None."""
+    try:
+        import torch
+        from PIL import Image
+        import torchvision.transforms as transforms
+        from check_orientation import pre_trained_models
+
+        # Load model (cached after first call)
+        if not hasattr(detect_orientation_from_ml, '_model'):
+            detect_orientation_from_ml._model = pre_trained_models.create_model("swsl_resnext50_32x4d")
+            detect_orientation_from_ml._model.eval()
+
+        model = detect_orientation_from_ml._model
+
+        transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ])
+
+        img = Image.open(path).convert("RGB")
+        img_tensor = transform(img).unsqueeze(0)
+
+        with torch.no_grad():
+            output = model(img_tensor)
+            probs = output[0].numpy()
+            pred_class = probs.argmax()
+
+        # Model predicts current rotation of image
+        # If image is at 270°, we need to rotate 90° CW to fix
+        # If image is at 90°, we need to rotate 270° CW to fix
+        fix_rotation = {0: 0, 1: 270, 2: 180, 3: 90}
+        return fix_rotation[pred_class]
+    except Exception as e:
+        return None
+
+
+def detect_orientation_from_llm(path: Path) -> int | None:
+    """Detect image orientation using vision LLM. Returns rotation needed (0, 90, 180, 270) or None."""
+    prompt = """Look at this image. Is it rotated incorrectly?
+Respond with ONLY one of these exact words:
+- "correct" if the image is right-side up
+- "90" if it needs to be rotated 90 degrees clockwise to be correct
+- "180" if it's upside down
+- "270" if it needs to be rotated 270 degrees clockwise (or 90 counter-clockwise) to be correct"""
+
+    try:
+        with open(path, "rb") as f:
+            image_data = base64.b64encode(f.read()).decode()
+
+        payload = {
+            "model": MODEL,
+            "prompt": prompt,
+            "images": [image_data],
+            "stream": False
+        }
+
+        result = subprocess.run(
+            ["curl", "-s", "http://localhost:11434/api/generate", "-d", "@-"],
+            input=json.dumps(payload),
+            capture_output=True, text=True, timeout=60
+        )
+
+        if result.returncode != 0:
+            return None
+
+        response = json.loads(result.stdout)
+        text = response.get("response", "").strip().lower()
+
+        if "correct" in text or "right" in text or "normal" in text:
+            return 0
+        elif "270" in text:
+            return 270
+        elif "180" in text:
+            return 180
+        elif "90" in text:
+            return 90
+
+        return None
+    except Exception:
+        return None
+
+
 def detect_orientation_from_faces(path: Path) -> int | None:
     """Detect image orientation using face detection. Returns rotation needed (0, 90, 180, 270) or None."""
     import face_recognition
@@ -952,6 +1036,8 @@ def main():
     parser.add_argument("--duplicates", action="store_true", help="Find duplicate images")
     parser.add_argument("--fix-orientation", action="store_true", help="Fix photo orientation from EXIF")
     parser.add_argument("--detect-orientation", action="store_true", help="Detect and fix orientation using face detection")
+    parser.add_argument("--detect-orientation-llm", action="store_true", help="Detect and fix orientation using vision LLM")
+    parser.add_argument("--detect-orientation-ml", action="store_true", help="Detect and fix orientation using ResNet ML model")
     parser.add_argument("--faces", action="store_true", help="Find and cluster faces")
     parser.add_argument("--people", action="store_true", help="List/name known people (no re-scan)")
     parser.add_argument("--name", action="store_true", help="Prompt to name (use with --faces or --people)")
@@ -1033,6 +1119,60 @@ def main():
                     print(f"Rotated {rotation}°: \"{path}\"")
                     fixed += 1
         print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos ({no_faces} had no detectable faces)")
+        return
+
+    if args.detect_orientation_llm:
+        photos = find_photos(args.directory)
+        image_exts = {".jpg", ".jpeg", ".png"}
+        photos = [p for p in photos if p.suffix.lower() in image_exts]
+        if args.limit:
+            photos = photos[:args.limit]
+        print(f"Detecting orientation in {len(photos)} images using LLM...")
+        fixed = 0
+        for i, path in enumerate(photos, 1):
+            print(f"[{i}/{len(photos)}] ", end="", flush=True)
+            rotation = detect_orientation_from_llm(path)
+            if rotation is None:
+                print(f"? \"{path}\"")
+                continue
+            if rotation == 0:
+                print(f"✓ \"{path}\"")
+                continue
+            if args.dry_run:
+                print(f"Would rotate {rotation}°: \"{path}\"")
+                fixed += 1
+            else:
+                if rotate_image(path, rotation):
+                    print(f"Rotated {rotation}°: \"{path}\"")
+                    fixed += 1
+        print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos")
+        return
+
+    if args.detect_orientation_ml:
+        photos = find_photos(args.directory)
+        image_exts = {".jpg", ".jpeg", ".png"}
+        photos = [p for p in photos if p.suffix.lower() in image_exts]
+        if args.limit:
+            photos = photos[:args.limit]
+        print(f"Detecting orientation in {len(photos)} images using ML model...")
+        fixed = 0
+        for i, path in enumerate(photos, 1):
+            print(f"[{i}/{len(photos)}] ", end="", flush=True)
+            rotation = detect_orientation_from_ml(path)
+            if rotation is None:
+                print(f"? \"{path}\"")
+                continue
+            if rotation == 0:
+                print(f"✓ \"{path}\"")
+                continue
+            if args.dry_run:
+                print(f"Would rotate {rotation}°: \"{path}\"")
+                fixed += 1
+            else:
+                if rotate_image(path, rotation):
+                    print(f"Rotated {rotation}°: \"{path}\"")
+                    fixed += 1
+        print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos")
         return
 
     if args.people:
