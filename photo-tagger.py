@@ -8,6 +8,15 @@ Results cached in SQLite for resumability.
 import warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated")
 
+import signal
+import sys
+
+def handle_interrupt(signum, frame):
+    print("\n\nInterrupted. Progress saved.")
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, handle_interrupt)
+
 import sqlite3
 import subprocess
 import json
@@ -35,6 +44,7 @@ def init_db():
     conn.execute("""
         CREATE TABLE IF NOT EXISTS photos (
             path TEXT PRIMARY KEY,
+            hash TEXT,
             mtime REAL,
             exif_date TEXT,
             tags TEXT,
@@ -46,6 +56,13 @@ def init_db():
             error TEXT
         )
     """)
+    # Add hash column if missing (migration)
+    try:
+        conn.execute("ALTER TABLE photos ADD COLUMN hash TEXT")
+    except sqlite3.OperationalError:
+        pass  # Column already exists
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(hash)")
+
     conn.execute("""
         CREATE TABLE IF NOT EXISTS people (
             id INTEGER PRIMARY KEY,
@@ -59,14 +76,32 @@ def init_db():
         CREATE TABLE IF NOT EXISTS photo_faces (
             id INTEGER PRIMARY KEY,
             photo_path TEXT,
+            photo_hash TEXT,
             person_id INTEGER,
             face_index INTEGER,
             encoding BLOB,
             FOREIGN KEY (person_id) REFERENCES people(id)
         )
     """)
+    # Add hash column if missing (migration)
+    try:
+        conn.execute("ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_faces_hash ON photo_faces(photo_hash)")
+
     conn.commit()
     return conn
+
+
+def compute_hash(path: Path) -> str:
+    """Compute SHA256 hash of file content."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]  # First 16 chars is enough
 
 
 def get_exif_date(path: Path) -> str | None:
@@ -100,8 +135,8 @@ def get_exif_date(path: Path) -> str | None:
     return None
 
 
-def needs_processing(conn: sqlite3.Connection, path: Path, min_age: int = 0) -> bool:
-    """Check if file needs processing (not in DB or modified)."""
+def needs_processing(conn: sqlite3.Connection, path: Path, min_age: int = 0) -> tuple[bool, str]:
+    """Check if file needs processing. Returns (needs_processing, file_hash)."""
     import time
     stat = path.stat()
     mtime = stat.st_mtime
@@ -110,17 +145,37 @@ def needs_processing(conn: sqlite3.Connection, path: Path, min_age: int = 0) -> 
     if min_age > 0:
         age = time.time() - mtime
         if age < min_age:
-            return False
+            return False, ""
 
+    file_hash = compute_hash(path)
+
+    # Check by path first
     cur = conn.execute(
-        "SELECT mtime, error FROM photos WHERE path = ?",
+        "SELECT mtime, error, hash FROM photos WHERE path = ?",
         (str(path),)
     )
     row = cur.fetchone()
-    if row is None:
-        return True
-    # Re-process if modified or had error
-    return row[0] != mtime or row[1] is not None
+    if row is not None:
+        # Re-process if modified or had error
+        return (row[0] != mtime or row[1] is not None), file_hash
+
+    # Check by hash (file may have been moved)
+    cur = conn.execute(
+        "SELECT path, error FROM photos WHERE hash = ?",
+        (file_hash,)
+    )
+    row = cur.fetchone()
+    if row is not None:
+        old_path = row[0]
+        # Update path in database
+        conn.execute("UPDATE photos SET path = ? WHERE hash = ?", (str(path), file_hash))
+        conn.execute("UPDATE photo_faces SET photo_path = ? WHERE photo_hash = ?", (str(path), file_hash))
+        conn.commit()
+        print(f"  (updated path: {old_path} -> {path})")
+        # Re-process only if had error
+        return row[1] is not None, file_hash
+
+    return True, file_hash
 
 
 def analyze_photo(path: Path) -> dict:
@@ -162,7 +217,7 @@ def analyze_photo(path: Path) -> dict:
         return {"description": text, "tags": [], "error": "parse_failed"}
 
 
-def process_file(conn: sqlite3.Connection, path: Path, dry_run: bool = False):
+def process_file(conn: sqlite3.Connection, path: Path, file_hash: str, dry_run: bool = False):
     """Process a single file."""
     mtime = path.stat().st_mtime
     exif_date = get_exif_date(path)
@@ -175,11 +230,12 @@ def process_file(conn: sqlite3.Connection, path: Path, dry_run: bool = False):
         result = analyze_photo(path)
         conn.execute("""
             INSERT OR REPLACE INTO photos
-            (path, mtime, exif_date, tags, people_count, event_type,
+            (path, hash, mtime, exif_date, tags, people_count, event_type,
              location_type, description, processed_at, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             str(path),
+            file_hash,
             mtime,
             exif_date,
             json.dumps(result.get("tags", [])),
@@ -194,9 +250,9 @@ def process_file(conn: sqlite3.Connection, path: Path, dry_run: bool = False):
         print(f"✓ \"{path}\": {result.get('tags', [])[:3]}")
     except Exception as e:
         conn.execute("""
-            INSERT OR REPLACE INTO photos (path, mtime, exif_date, error, processed_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (str(path), mtime, exif_date, str(e), datetime.now().isoformat()))
+            INSERT OR REPLACE INTO photos (path, hash, mtime, exif_date, error, processed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (str(path), file_hash, mtime, exif_date, str(e), datetime.now().isoformat()))
         conn.commit()
         print(f"✗ \"{path}\": {e}")
 
@@ -361,10 +417,11 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
 
         # Save photo-face relationships
         for path, idx, loc in faces:
+            file_hash = compute_hash(path)
             conn.execute("""
-                INSERT OR REPLACE INTO photo_faces (photo_path, person_id, face_index)
-                VALUES (?, ?, ?)
-            """, (str(path), person_id, idx))
+                INSERT OR REPLACE INTO photo_faces (photo_path, photo_hash, person_id, face_index)
+                VALUES (?, ?, ?, ?)
+            """, (str(path), file_hash, person_id, idx))
         conn.commit()
 
         if existing_name:
@@ -484,15 +541,166 @@ def list_people(conn: sqlite3.Connection, name_people: bool = False, allow_renam
         print()
 
 
+def detect_orientation_from_faces(path: Path) -> int | None:
+    """Detect image orientation using face detection. Returns rotation needed (0, 90, 180, 270) or None."""
+    import face_recognition
+    from PIL import Image
+
+    try:
+        # Try each rotation and see which one detects the most faces
+        original = Image.open(path)
+        best_rotation = None
+        best_face_count = 0
+
+        for rotation in [0, 90, 180, 270]:
+            if rotation == 0:
+                img = original
+            else:
+                img = original.rotate(-rotation, expand=True)
+
+            # Convert to numpy array for face_recognition
+            import numpy as np
+            img_array = np.array(img)
+
+            # Count faces detected at this rotation
+            face_locations = face_recognition.face_locations(img_array)
+            face_count = len(face_locations)
+
+            if face_count > best_face_count:
+                best_face_count = face_count
+                best_rotation = rotation
+
+        original.close()
+
+        if best_face_count == 0:
+            return None  # No faces at any rotation
+
+        return best_rotation
+    except Exception:
+        return None
+
+
+def rotate_image(path: Path, degrees: int) -> bool:
+    """Rotate image by specified degrees (90, 180, 270). Lossless for JPEG."""
+    if degrees == 0:
+        return False
+
+    if path.suffix.lower() in (".jpg", ".jpeg"):
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        result = subprocess.run(
+            ["jpegtran", "-copy", "all", "-perfect", "-rotate", str(degrees),
+             "-outfile", tmp_path, str(path)],
+            capture_output=True
+        )
+        if result.returncode == 0:
+            import shutil
+            shutil.move(tmp_path, str(path))
+            return True
+        else:
+            Path(tmp_path).unlink(missing_ok=True)
+            return False
+    else:
+        from PIL import Image
+        try:
+            with Image.open(path) as img:
+                # PIL rotates counter-clockwise, so negate
+                rotated = img.rotate(-degrees, expand=True)
+                fmt = img.format or "PNG"
+                rotated.save(path, fmt)
+                return True
+        except Exception:
+            return False
+
+
+def fix_orientation(path: Path) -> bool:
+    """Fix photo orientation based on EXIF data. Returns True if modified."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            orientation = exif.get(274)  # 274 is the orientation tag
+            if orientation is None or orientation == 1:
+                return False  # Already correct
+
+        # Use jpegtran for lossless JPEG rotation
+        if path.suffix.lower() in (".jpg", ".jpeg"):
+            # Map EXIF orientation to jpegtran transforms
+            transforms = {
+                2: ["-flip", "horizontal"],
+                3: ["-rotate", "180"],
+                4: ["-flip", "vertical"],
+                5: ["-transpose"],
+                6: ["-rotate", "90"],
+                7: ["-transverse"],
+                8: ["-rotate", "270"],
+            }
+            if orientation not in transforms:
+                return False
+
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp_path = tmp.name
+
+            result = subprocess.run(
+                ["jpegtran", "-copy", "all", "-perfect"] + transforms[orientation] +
+                ["-outfile", tmp_path, str(path)],
+                capture_output=True
+            )
+            if result.returncode == 0:
+                import shutil
+                shutil.move(tmp_path, str(path))
+                # Reset EXIF orientation to 1 (normal)
+                subprocess.run(
+                    ["exiv2", "-M", "set Exif.Image.Orientation 1", str(path)],
+                    capture_output=True
+                )
+                return True
+            else:
+                Path(tmp_path).unlink(missing_ok=True)
+                return False
+        else:
+            # Fallback to PIL for non-JPEG (lossy for formats that don't support lossless)
+            from PIL import ImageOps
+            with Image.open(path) as img:
+                fixed = ImageOps.exif_transpose(img)
+                if fixed is not None:
+                    fmt = img.format or "PNG"
+                    fixed.save(path, fmt)
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def get_people_in_photo(conn: sqlite3.Connection, photo_path: str) -> list[str]:
     """Get names of people in a photo."""
+    # Try by path first
     cur = conn.execute("""
         SELECT DISTINCT p.name FROM photo_faces pf
         JOIN people p ON pf.person_id = p.id
         WHERE pf.photo_path = ? AND p.name IS NOT NULL AND p.name != ''
         ORDER BY p.name
     """, (photo_path,))
-    return [row[0] for row in cur.fetchall()]
+    names = [row[0] for row in cur.fetchall()]
+    if names:
+        return names
+
+    # Fallback to hash lookup
+    try:
+        file_hash = compute_hash(Path(photo_path))
+        cur = conn.execute("""
+            SELECT DISTINCT p.name FROM photo_faces pf
+            JOIN people p ON pf.person_id = p.id
+            WHERE pf.photo_hash = ? AND p.name IS NOT NULL AND p.name != ''
+            ORDER BY p.name
+        """, (file_hash,))
+        return [row[0] for row in cur.fetchall()]
+    except Exception:
+        return []
 
 
 def organize_by_events(conn: sqlite3.Connection, base_dir: Path, dry_run: bool = False):
@@ -577,15 +785,24 @@ def organize_by_events(conn: sqlite3.Connection, base_dir: Path, dry_run: bool =
             src = photo["path"]
 
             # Build filename with people names
+            # Normalize spaces in original filename
+            import re
+            clean_stem = re.sub(r'\s+', ' ', src.stem).strip()
+
+            # Normalize extension
+            ext = src.suffix.lower()
+            if ext == ".jpeg":
+                ext = ".jpg"
+
             people = get_people_in_photo(conn, str(src))
             if people:
                 # Sanitize names for filename
                 people_str = "_".join(n.replace(" ", "-") for n in people[:5])
                 if len(people) > 5:
                     people_str += f"_+{len(people)-5}"
-                new_name = f"{src.stem}_{people_str}{src.suffix}"
+                new_name = f"{clean_stem}_{people_str}{ext}"
             else:
-                new_name = src.name
+                new_name = f"{clean_stem}{ext}"
 
             dst = target_dir / new_name
 
@@ -733,6 +950,8 @@ def main():
     parser.add_argument("--events", action="store_true", help="Cluster by date and suggest events")
     parser.add_argument("--organize", action="store_true", help="Move photos into event folders")
     parser.add_argument("--duplicates", action="store_true", help="Find duplicate images")
+    parser.add_argument("--fix-orientation", action="store_true", help="Fix photo orientation from EXIF")
+    parser.add_argument("--detect-orientation", action="store_true", help="Detect and fix orientation using face detection")
     parser.add_argument("--faces", action="store_true", help="Find and cluster faces")
     parser.add_argument("--people", action="store_true", help="List/name known people (no re-scan)")
     parser.add_argument("--name", action="store_true", help="Prompt to name (use with --faces or --people)")
@@ -762,6 +981,60 @@ def main():
         find_duplicates(args.directory)
         return
 
+    if args.fix_orientation:
+        photos = find_photos(args.directory)
+        image_exts = {".jpg", ".jpeg", ".png"}
+        photos = [p for p in photos if p.suffix.lower() in image_exts]
+        print(f"Checking {len(photos)} images for orientation...")
+        fixed = 0
+        for i, path in enumerate(photos, 1):
+            if i % 100 == 0:
+                print(f"  Checked {i}/{len(photos)}...")
+            if args.dry_run:
+                from PIL import Image
+                try:
+                    with Image.open(path) as img:
+                        orientation = img.getexif().get(274)
+                        if orientation and orientation != 1:
+                            print(f"Would fix: \"{path}\" (orientation={orientation})")
+                            fixed += 1
+                except Exception:
+                    pass
+            else:
+                if fix_orientation(path):
+                    print(f"Fixed: \"{path}\"")
+                    fixed += 1
+        print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos")
+        return
+
+    if args.detect_orientation:
+        photos = find_photos(args.directory)
+        image_exts = {".jpg", ".jpeg", ".png"}
+        photos = [p for p in photos if p.suffix.lower() in image_exts]
+        if args.limit:
+            photos = photos[:args.limit]
+        print(f"Detecting orientation in {len(photos)} images using face detection...")
+        fixed = 0
+        no_faces = 0
+        for i, path in enumerate(photos, 1):
+            if i % 10 == 0:
+                print(f"  Processed {i}/{len(photos)}...")
+            rotation = detect_orientation_from_faces(path)
+            if rotation is None:
+                no_faces += 1
+                continue
+            if rotation == 0:
+                continue  # Already correct
+            if args.dry_run:
+                print(f"Would rotate {rotation}°: \"{path}\"")
+                fixed += 1
+            else:
+                if rotate_image(path, rotation):
+                    print(f"Rotated {rotation}°: \"{path}\"")
+                    fixed += 1
+        print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos ({no_faces} had no detectable faces)")
+        return
+
     if args.people:
         list_people(conn, args.name, args.rename)
         return
@@ -774,16 +1047,20 @@ def main():
     print(f"Found {len(photos)} photos/videos")
 
     # Filter to only those needing processing
-    to_process = [p for p in photos if needs_processing(conn, p, args.min_age)]
+    to_process = []
+    for p in photos:
+        needs, file_hash = needs_processing(conn, p, args.min_age)
+        if needs:
+            to_process.append((p, file_hash))
     print(f"Need processing: {len(to_process)}")
 
     if args.limit:
         to_process = to_process[:args.limit]
         print(f"Limited to: {len(to_process)}")
 
-    for i, path in enumerate(to_process, 1):
+    for i, (path, file_hash) in enumerate(to_process, 1):
         print(f"[{i}/{len(to_process)}] ", end="")
-        process_file(conn, path, args.dry_run)
+        process_file(conn, path, file_hash, args.dry_run)
 
     if not args.dry_run:
         show_stats(conn)
