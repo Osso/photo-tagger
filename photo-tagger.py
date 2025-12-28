@@ -1120,6 +1120,63 @@ def get_people_in_photo(conn: sqlite3.Connection, photo_path: str) -> list[str]:
         return []
 
 
+def rename_with_names(conn: sqlite3.Connection, directory: Path, dry_run: bool = False):
+    """Rename photos to include people names."""
+    import re
+
+    photos = find_photos(directory)
+    image_exts = {".jpg", ".jpeg", ".png", ".heic"}
+    photos = [p for p in photos if p.suffix.lower() in image_exts]
+
+    print(f"Checking {len(photos)} photos for people names...")
+    renamed = 0
+    skipped = 0
+
+    for i, path in enumerate(photos, 1):
+        if i % 100 == 0:
+            print(f"  Processed {i}/{len(photos)}...")
+
+        people = get_people_in_photo(conn, str(path))
+        if not people:
+            skipped += 1
+            continue
+
+        # Build new filename with people names
+        stem = path.stem
+        ext = path.suffix.lower()
+        if ext == ".jpeg":
+            ext = ".jpg"
+
+        # Check if names already in filename
+        people_str = "_".join(n.replace(" ", "-") for n in people[:5])
+        if len(people) > 5:
+            people_str += f"_+{len(people)-5}"
+
+        if people_str in stem:
+            continue  # Already has names
+
+        # Clean up stem (normalize spaces)
+        clean_stem = re.sub(r'\s+', ' ', stem).strip()
+        new_name = f"{clean_stem}_{people_str}{ext}"
+        new_path = path.parent / new_name
+
+        if new_path.exists():
+            print(f"  Skip (exists): \"{new_path}\"")
+            continue
+
+        if dry_run:
+            print(f"Would rename: \"{path.name}\" -> \"{new_name}\"")
+        else:
+            path.rename(new_path)
+            # Update database
+            conn.execute("UPDATE photos SET path = ? WHERE path = ?", (str(new_path), str(path)))
+            conn.commit()
+            print(f"Renamed: \"{path.name}\" -> \"{new_name}\"")
+        renamed += 1
+
+    print(f"\n{'Would rename' if dry_run else 'Renamed'} {renamed} photos ({skipped} had no people)")
+
+
 def fix_file_dates(directory: Path, dry_run: bool = False):
     """Update file mtime to match EXIF date."""
     import os
@@ -1480,8 +1537,7 @@ def main():
     parser.add_argument("directory", type=Path, help="Directory to scan")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be processed")
     parser.add_argument("--stats", action="store_true", help="Show statistics only")
-    parser.add_argument("--events", action="store_true", help="Cluster by date and suggest events")
-    parser.add_argument("--organize", action="store_true", help="Move photos into event folders")
+    parser.add_argument("--organize-by-event", action="store_true", help="Move photos into event folders")
     parser.add_argument("--organize-by-year", action="store_true", help="Move photos into year folders (no tagging needed)")
     parser.add_argument("--move-duplicates", action="store_true", help="Move similar images to Duplicates folder (perceptual hash)")
     parser.add_argument("--delete-exact-duplicates", action="store_true", help="Delete exact duplicates (SHA256, keeps shortest filename)")
@@ -1492,8 +1548,10 @@ def main():
     parser.add_argument("--fix-dates", action="store_true", help="Set file mtime from EXIF date")
     parser.add_argument("--fix-orientation-llm", action="store_true", help="Fix orientation using vision LLM")
     parser.add_argument("--fix-orientation-ml", action="store_true", help="Fix orientation using ResNet ML model")
+    parser.add_argument("--compute-tags", action="store_true", help="Analyze photos with vision LLM for tags")
     parser.add_argument("--compute-faces", action="store_true", help="Find and cluster faces")
     parser.add_argument("--name-people", action="store_true", help="Name/rename known people")
+    parser.add_argument("--rename-with-names", action="store_true", help="Rename photos to include people names")
     parser.add_argument("--name", action="store_true", help="Prompt to name (use with --compute-faces)")
     parser.add_argument("--limit", type=int, help="Process only N files")
     parser.add_argument("--min-age", type=int, default=300, help="Skip files modified within N seconds (default: 300)")
@@ -1508,11 +1566,7 @@ def main():
         show_stats(conn)
         return
 
-    if args.events:
-        show_events(conn)
-        return
-
-    if args.organize:
+    if args.organize_by_event:
         organize_by_events(conn, args.directory, args.dry_run)
         return
 
@@ -1648,31 +1702,39 @@ def main():
         list_people(conn, name_people=True, allow_rename=True)
         return
 
+    if args.rename_with_names:
+        rename_with_names(conn, args.directory, args.dry_run)
+        return
+
     if args.compute_faces:
         find_faces(conn, args.directory, args.name)
         return
 
-    photos = find_photos(args.directory)
-    print(f"Found {len(photos)} photos/videos")
+    if args.compute_tags:
+        photos = find_photos(args.directory)
+        print(f"Found {len(photos)} photos/videos")
 
-    # Filter to only those needing processing
-    to_process = []
-    for p in photos:
-        needs, file_hash = needs_processing(conn, p, args.min_age)
-        if needs:
-            to_process.append((p, file_hash))
-    print(f"Need processing: {len(to_process)}")
+        # Filter to only those needing processing
+        to_process = []
+        for p in photos:
+            needs, file_hash = needs_processing(conn, p, args.min_age)
+            if needs:
+                to_process.append((p, file_hash))
+        print(f"Need processing: {len(to_process)}")
 
-    if args.limit:
-        to_process = to_process[:args.limit]
-        print(f"Limited to: {len(to_process)}")
+        if args.limit:
+            to_process = to_process[:args.limit]
+            print(f"Limited to: {len(to_process)}")
 
-    for i, (path, file_hash) in enumerate(to_process, 1):
-        print(f"[{i}/{len(to_process)}] ", end="")
-        process_file(conn, path, file_hash, args.dry_run)
+        for i, (path, file_hash) in enumerate(to_process, 1):
+            print(f"[{i}/{len(to_process)}] ", end="")
+            process_file(conn, path, file_hash, args.dry_run)
 
-    if not args.dry_run:
-        show_stats(conn)
+        if not args.dry_run:
+            show_stats(conn)
+        return
+
+    parser.print_help()
 
 
 if __name__ == "__main__":
