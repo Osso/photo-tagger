@@ -26,16 +26,21 @@ from datetime import datetime
 import argparse
 
 DB_PATH = Path.home() / ".cache" / "photo-tagger" / "photos.db"
-MODEL = "llava:7b"  # Good quality vision model
+OUTPUT_DIR = Path("/syncthing/Pictures/Organized")
+DUPLICATES_DIR = Path("/syncthing/Pictures/Duplicates")
+MODEL = "qwen3-vl:8b"  # Best for orientation detection + tagging
 
 PROMPT = """Analyze this photo and respond with ONLY valid JSON (no markdown):
 {
+  "rotation": 0,
   "tags": ["tag1", "tag2"],
   "people_count": 0,
   "event_type": "birthday/wedding/vacation/casual/portrait/landscape/other",
   "location_type": "indoor/outdoor/beach/park/home/restaurant/other",
   "description": "one sentence description"
-}"""
+}
+
+For "rotation": If the image is sideways or upside down, specify degrees clockwise needed to fix it (0, 90, 180, or 270). Use 0 if already correct."""
 
 
 def init_db():
@@ -62,20 +67,28 @@ def init_db():
     except sqlite3.OperationalError:
         pass  # Column already exists
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(hash)")
+    # Add phash column if missing (migration)
+    try:
+        conn.execute("ALTER TABLE photos ADD COLUMN phash TEXT")
+    except sqlite3.OperationalError:
+        pass  # Column already exists
+    # Add faces_scanned column if missing (migration)
+    try:
+        conn.execute("ALTER TABLE photos ADD COLUMN faces_scanned INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # Column already exists
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS people (
             id INTEGER PRIMARY KEY,
             name TEXT,
             encoding BLOB,
-            sample_photo TEXT,
             created_at TEXT
         )
     """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS photo_faces (
             id INTEGER PRIMARY KEY,
-            photo_path TEXT,
             photo_hash TEXT,
             person_id INTEGER,
             face_index INTEGER,
@@ -102,6 +115,54 @@ def compute_hash(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()[:16]  # First 16 chars is enough
+
+
+def get_exif_datetime(path: Path) -> datetime | None:
+    """Extract full datetime from EXIF using exiv2."""
+    try:
+        result = subprocess.run(
+            ["exiv2", "-g", "DateTimeOriginal", "-Pv", str(path)],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            # Format: "2013:08:10 11:16:56"
+            dt_str = result.stdout.strip()
+            return datetime.strptime(dt_str, "%Y:%m:%d %H:%M:%S")
+    except Exception:
+        pass
+
+    return None
+
+
+def get_video_datetime(path: Path) -> datetime | None:
+    """Extract creation datetime from video using ffprobe."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries", "format_tags=creation_time",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            # Format: "2018-06-09T17:24:17.000000Z"
+            dt_str = result.stdout.strip()
+            # Remove microseconds and Z suffix
+            if "." in dt_str:
+                dt_str = dt_str.split(".")[0]
+            if dt_str.endswith("Z"):
+                dt_str = dt_str[:-1]
+            return datetime.fromisoformat(dt_str)
+    except Exception:
+        pass
+
+    return None
+
+
+def get_media_datetime(path: Path) -> datetime | None:
+    """Extract datetime from photo or video."""
+    video_exts = {".mov", ".mp4", ".avi", ".3gp", ".mkv", ".webm", ".m4v"}
+    if path.suffix.lower() in video_exts:
+        return get_video_datetime(path)
+    return get_exif_datetime(path)
 
 
 def get_exif_date(path: Path) -> str | None:
@@ -169,7 +230,6 @@ def needs_processing(conn: sqlite3.Connection, path: Path, min_age: int = 0) -> 
         old_path = row[0]
         # Update path in database
         conn.execute("UPDATE photos SET path = ? WHERE hash = ?", (str(path), file_hash))
-        conn.execute("UPDATE photo_faces SET photo_path = ? WHERE photo_hash = ?", (str(path), file_hash))
         conn.commit()
         print(f"  (updated path: {old_path} -> {path})")
         # Re-process only if had error
@@ -178,16 +238,33 @@ def needs_processing(conn: sqlite3.Connection, path: Path, min_age: int = 0) -> 
     return True, file_hash
 
 
-def analyze_photo(path: Path) -> dict:
+def analyze_photo(path: Path, max_size: int = 1024, prompt: str = None) -> dict:
     """Send photo to ollama vision model for analysis."""
-    # Read and base64 encode image
-    with open(path, "rb") as f:
-        image_data = base64.b64encode(f.read()).decode()
+    from PIL import Image
+    import io
+
+    if prompt is None:
+        prompt = PROMPT
+
+    # Resize image to reduce processing time
+    with Image.open(path) as img:
+        # Convert to RGB if needed (handles RGBA, palette, etc.)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+
+        # Resize if larger than max_size
+        if max(img.size) > max_size:
+            img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+
+        # Encode to JPEG
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=85)
+        image_data = base64.b64encode(buffer.getvalue()).decode()
 
     # Call ollama API
     payload = {
         "model": MODEL,
-        "prompt": PROMPT,
+        "prompt": prompt,
         "images": [image_data],
         "stream": False
     }
@@ -196,7 +273,7 @@ def analyze_photo(path: Path) -> dict:
         ["curl", "-s", "http://localhost:11434/api/generate",
          "-d", "@-"],
         input=json.dumps(payload),
-        capture_output=True, text=True, timeout=120
+        capture_output=True, text=True, timeout=300
     )
 
     if result.returncode != 0:
@@ -227,7 +304,17 @@ def process_file(conn: sqlite3.Connection, path: Path, file_hash: str, dry_run: 
         return
 
     try:
+        import time
+        start = time.time()
         result = analyze_photo(path)
+        elapsed = time.time() - start
+
+        # Fix rotation if needed
+        rotation = result.get("rotation", 0)
+        rotated = False
+        if rotation in (90, 180, 270):
+            rotated = rotate_image(path, rotation)
+
         conn.execute("""
             INSERT OR REPLACE INTO photos
             (path, hash, mtime, exif_date, tags, people_count, event_type,
@@ -247,7 +334,8 @@ def process_file(conn: sqlite3.Connection, path: Path, file_hash: str, dry_run: 
             result.get("error")
         ))
         conn.commit()
-        print(f"✓ \"{path}\": {result.get('tags', [])[:3]}")
+        rot_str = f" [rotated {rotation}°]" if rotated else ""
+        print(f"✓ ({elapsed:.1f}s) {path.name}: {result.get('tags', [])[:3]}{rot_str}")
     except Exception as e:
         conn.execute("""
             INSERT OR REPLACE INTO photos (path, hash, mtime, exif_date, error, processed_at)
@@ -259,7 +347,14 @@ def process_file(conn: sqlite3.Connection, path: Path, file_hash: str, dry_run: 
 
 def find_photos(directory: Path) -> list[Path]:
     """Find all photo/video files."""
-    extensions = {".jpg", ".jpeg", ".png", ".heic", ".mov", ".mp4", ".avi", ".3gp"}
+    extensions = {
+        # Common formats
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic",
+        # RAW formats
+        ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf",
+        # Video formats
+        ".mov", ".mp4", ".avi", ".3gp", ".mkv", ".webm", ".m4v",
+    }
     photos = []
     for ext in extensions:
         photos.extend(directory.rglob(f"*{ext}"))
@@ -267,29 +362,176 @@ def find_photos(directory: Path) -> list[Path]:
     return sorted(set(photos))
 
 
-def find_duplicates(directory: Path, threshold: int = 5):
-    """Find duplicate images using perceptual hashing."""
+def find_corrupted(directory: Path, delete: bool = False, dry_run: bool = False):
+    """Find corrupted image files that can't be opened."""
+    from PIL import Image
+
+    photos = find_photos(directory)
+    image_exts = {".jpg", ".jpeg", ".png", ".heic", ".gif", ".bmp", ".tif", ".tiff"}
+    photos = [p for p in photos if p.suffix.lower() in image_exts]
+
+    print(f"Checking {len(photos)} images for corruption...")
+
+    corrupted = []
+    for i, path in enumerate(photos, 1):
+        if i % 500 == 0:
+            print(f"  Checked {i}/{len(photos)}...")
+        try:
+            with Image.open(path) as img:
+                img.verify()
+        except Exception as e:
+            corrupted.append((path, str(e)))
+
+    print(f"\n=== Found {len(corrupted)} corrupted files ===\n")
+
+    deleted = 0
+    for path, error in corrupted:
+        if delete:
+            if dry_run:
+                print(f"Would delete: \"{path}\" ({error})")
+            else:
+                path.unlink()
+                print(f"Deleted: \"{path}\" ({error})")
+            deleted += 1
+        else:
+            print(f"\"{path}\": {error}")
+
+    if delete:
+        print(f"\n{'Would delete' if dry_run else 'Deleted'} {deleted} corrupted files")
+
+
+def compute_hashes(conn: sqlite3.Connection, directory: Path):
+    """Compute and cache perceptual hashes for all images."""
     import imagehash
     from PIL import Image
+
+    photos = find_photos(directory)
+    image_exts = {".jpg", ".jpeg", ".png", ".heic", ".gif", ".bmp", ".tif", ".tiff"}
+    photos = [p for p in photos if p.suffix.lower() in image_exts]
+
+    # Load existing hashes
+    cached = set()
+    cur = conn.execute("SELECT path FROM photos WHERE phash IS NOT NULL")
+    for row in cur.fetchall():
+        cached.add(row[0])
+
+    to_hash = [p for p in photos if str(p) not in cached]
+    print(f"Found {len(photos)} images, {len(cached)} already hashed, {len(to_hash)} to hash...")
+
+    for i, path in enumerate(to_hash, 1):
+        if i % 100 == 0:
+            print(f"  Hashed {i}/{len(to_hash)}...")
+            conn.commit()
+        try:
+            img = Image.open(path)
+            h = imagehash.phash(img)
+            conn.execute(
+                "INSERT OR REPLACE INTO photos (path, phash) VALUES (?, ?)",
+                (str(path), str(h))
+            )
+        except Exception as e:
+            print(f"  ✗ \"{path}\": {e}")
+
+    conn.commit()
+    print(f"Done. Hashed {len(to_hash)} images.")
+
+
+def find_exact_duplicates(conn: sqlite3.Connection, directory: Path, delete: bool = False, dry_run: bool = False):
+    """Find exact duplicate files using SHA256 content hash."""
+    from collections import defaultdict
+
+    all_files = find_photos(directory)
+    print(f"Finding exact duplicates in {len(all_files)} files...")
+
+    # Compute hashes
+    hashes = defaultdict(list)  # hash -> [paths]
+    for i, path in enumerate(all_files, 1):
+        if i % 100 == 0:
+            print(f"  Hashed {i}/{len(all_files)}...")
+
+        # Check if already in database
+        cur = conn.execute("SELECT hash FROM photos WHERE path = ?", (str(path),))
+        row = cur.fetchone()
+        if row and row[0]:
+            file_hash = row[0]
+        else:
+            file_hash = compute_hash(path)
+            # Store in database
+            conn.execute("""
+                INSERT OR REPLACE INTO photos (path, hash, mtime)
+                VALUES (?, ?, ?)
+            """, (str(path), file_hash, path.stat().st_mtime))
+
+        hashes[file_hash].append(path)
+
+    conn.commit()
+
+    # Find groups with duplicates
+    duplicates = [(h, paths) for h, paths in hashes.items() if len(paths) > 1]
+
+    print(f"\n=== Exact Duplicates Found: {len(duplicates)} groups ===\n")
+
+    deleted = 0
+    for h, paths in duplicates:
+        # Sort by path length (prefer shorter/cleaner names), then by name
+        paths = sorted(paths, key=lambda p: (len(str(p)), str(p)))
+        keep = paths[0]
+        remove = paths[1:]
+
+        if delete:
+            if not keep.exists():
+                continue
+            print(f"Keep: \"{keep}\"")
+            for p in remove:
+                if not p.exists():
+                    continue
+                if dry_run:
+                    print(f"  Would delete: \"{p}\"")
+                else:
+                    p.unlink()
+                    conn.execute("DELETE FROM photos WHERE path = ?", (str(p),))
+                    print(f"  Deleted: \"{p}\"")
+                deleted += 1
+            conn.commit()
+        else:
+            print(f"Hash {h}:")
+            for p in paths:
+                size_mb = p.stat().st_size / (1024 * 1024)
+                print(f"  \"{p}\" ({size_mb:.1f} MB)")
+        print()
+
+    if delete:
+        print(f"\n{'Would delete' if dry_run else 'Deleted'} {deleted} exact duplicates")
+
+    return len(duplicates)
+
+
+def find_duplicates(conn: sqlite3.Connection, directory: Path, threshold: int = 5, move: bool = False, dry_run: bool = False):
+    """Find duplicate images using cached perceptual hashes."""
+    import imagehash
+    import shutil
     from collections import defaultdict
 
     photos = find_photos(directory)
     # Filter to images only
-    image_exts = {".jpg", ".jpeg", ".png", ".heic"}
+    image_exts = {".jpg", ".jpeg", ".png", ".heic", ".gif", ".bmp", ".tif", ".tiff"}
     photos = [p for p in photos if p.suffix.lower() in image_exts]
+    photo_set = {str(p) for p in photos}
 
-    print(f"Scanning {len(photos)} images for duplicates...")
+    print(f"Finding duplicates in {len(photos)} images...")
+
+    # Load cached phashes from database (only for files in this directory)
+    cached = {}
+    cur = conn.execute("SELECT path, phash FROM photos WHERE phash IS NOT NULL")
+    for row in cur.fetchall():
+        if row[0] in photo_set:
+            cached[row[0]] = row[1]
+    print(f"  ({len(cached)} hashes loaded)")
 
     hashes = defaultdict(list)
-    for i, path in enumerate(photos, 1):
-        if i % 100 == 0:
-            print(f"  Hashed {i}/{len(photos)}...")
-        try:
-            img = Image.open(path)
-            h = imagehash.phash(img)
-            hashes[h].append(path)
-        except Exception as e:
-            print(f"  ✗ \"{path}\": {e}")
+    for path_str, phash_str in cached.items():
+        h = imagehash.hex_to_hash(phash_str)
+        hashes[h].append(Path(path_str))
 
     # Find groups with duplicates
     duplicates = []
@@ -307,11 +549,60 @@ def find_duplicates(directory: Path, threshold: int = 5):
         seen_hashes.add(h)
 
     print(f"\n=== Duplicates Found: {len(duplicates)} groups ===\n")
+
+    moved = 0
     for h, paths in duplicates:
-        print(f"Hash {h}:")
-        for p in paths:
-            print(f"  \"{p}\"")
+        # Sort by path length (prefer shorter/cleaner names), then by name
+        paths = sorted(paths, key=lambda p: (len(str(p)), str(p)))
+        keep = paths[0]
+        remove = paths[1:]
+
+        if move:
+            # Skip if keep file no longer exists (already moved)
+            if not keep.exists():
+                continue
+            print(f"Keep: \"{keep}\"")
+            for p in remove:
+                # Skip if file no longer exists (already moved)
+                if not p.exists():
+                    continue
+                # Get year from EXIF or mtime
+                exif_date = get_exif_date(p)
+                if exif_date:
+                    year = exif_date[:4]
+                else:
+                    mtime = p.stat().st_mtime
+                    year = datetime.fromtimestamp(mtime).strftime("%Y")
+
+                target_dir = DUPLICATES_DIR / year
+                dst = target_dir / p.name
+
+                # Handle duplicate filenames
+                if dst.exists():
+                    stem = dst.stem
+                    ext = dst.suffix
+                    i = 1
+                    while dst.exists():
+                        dst = target_dir / f"{stem}_{i}{ext}"
+                        i += 1
+
+                if dry_run:
+                    print(f"  Would move: \"{p}\" -> \"{dst}\"")
+                else:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(p), str(dst))
+                    conn.execute("UPDATE photos SET path = ? WHERE path = ?", (str(dst), str(p)))
+                    print(f"  Moved: \"{p}\" -> \"{dst}\"")
+                moved += 1
+            conn.commit()
+        else:
+            print(f"Hash {h}:")
+            for p in paths:
+                print(f"  \"{p}\"")
         print()
+
+    if move:
+        print(f"\n{'Would move' if dry_run else 'Moved'} {moved} duplicates to {DUPLICATES_DIR}")
 
 
 def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = False):
@@ -324,6 +615,11 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
     photos = find_photos(directory)
     image_exts = {".jpg", ".jpeg", ".png"}
     photos = [p for p in photos if p.suffix.lower() in image_exts]
+
+    # Skip photos already scanned for faces
+    cur = conn.execute("SELECT path FROM photos WHERE faces_scanned = 1")
+    scanned = {row[0] for row in cur.fetchall()}
+    photos = [p for p in photos if str(p) not in scanned]
 
     # Load existing known people
     known_people = []
@@ -360,6 +656,11 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
                 all_encodings.append((enc, path, j, matched_id, loc))
         except Exception as e:
             print(f"  ✗ \"{path}\": {e}")
+        # Mark photo as scanned for faces
+        conn.execute("INSERT OR REPLACE INTO photos (path, faces_scanned) VALUES (?, 1)", (str(path),))
+        if i % 100 == 0:
+            conn.commit()
+    conn.commit()
 
     print(f"\nFound {len(all_encodings)} faces total")
 
@@ -396,7 +697,6 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
 
     for i, (enc, faces, matched_id) in enumerate(clusters[:20]):
         sample_path, sample_idx, sample_loc = faces[0]
-        sample_photo = str(sample_path)
 
         # Check if already in database
         existing_name = None
@@ -409,9 +709,9 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
         else:
             # Save new cluster to database (unnamed)
             cur = conn.execute("""
-                INSERT INTO people (name, encoding, sample_photo, created_at)
-                VALUES (?, ?, ?, ?)
-            """, (None, pickle.dumps(enc), sample_photo, datetime.now().isoformat()))
+                INSERT INTO people (name, encoding, created_at)
+                VALUES (?, ?, ?)
+            """, (None, pickle.dumps(enc), datetime.now().isoformat()))
             person_id = cur.lastrowid
             conn.commit()
 
@@ -419,9 +719,9 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
         for path, idx, loc in faces:
             file_hash = compute_hash(path)
             conn.execute("""
-                INSERT OR REPLACE INTO photo_faces (photo_path, photo_hash, person_id, face_index)
-                VALUES (?, ?, ?, ?)
-            """, (str(path), file_hash, person_id, idx))
+                INSERT OR REPLACE INTO photo_faces (photo_hash, person_id, face_index)
+                VALUES (?, ?, ?)
+            """, (file_hash, person_id, idx))
         conn.commit()
 
         if existing_name:
@@ -440,7 +740,7 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
             top, right, bottom, left = sample_loc
             # Add padding around face
             padding = int((bottom - top) * 0.3)
-            img = Image.open(sample_photo)
+            img = Image.open(sample_path)
             crop_box = (
                 max(0, left - padding),
                 max(0, top - padding),
@@ -452,14 +752,25 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
             # Save to temp file and open
             with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
                 face_img.save(tmp.name)
-                print(f"\n  Face from: \"{sample_photo}\"")
+                print(f"\n  Face from: \"{sample_path}\"")
                 subprocess.Popen(["xdg-open", tmp.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+            import readline
+            def prefill_input(prompt: str, prefill: str = "") -> str:
+                def hook():
+                    readline.insert_text(prefill)
+                    readline.redisplay()
+                readline.set_startup_hook(hook)
+                try:
+                    return input(prompt).strip()
+                finally:
+                    readline.set_startup_hook()
+
             if existing_name:
-                name = input(f"  Rename \"{existing_name}\" (or Enter to keep): ").strip()
+                name = prefill_input("  Name: ", existing_name)
             else:
-                name = input("  Enter name for this person (or Enter to skip): ").strip()
-            if name:
+                name = input("  Enter name (or Enter to skip): ").strip()
+            if name and name != existing_name:
                 conn.execute("UPDATE people SET name = ? WHERE id = ?", (name, person_id))
                 conn.commit()
                 print(f"  ✓ Saved as \"{name}\"")
@@ -475,9 +786,12 @@ def list_people(conn: sqlite3.Connection, name_people: bool = False, allow_renam
     import tempfile
 
     cur = conn.execute("""
-        SELECT id, name, sample_photo, encoding, created_at
-        FROM people
-        ORDER BY created_at DESC
+        SELECT p.id, p.name, p.encoding, p.created_at,
+               COUNT(pf.id) as photo_count
+        FROM people p
+        LEFT JOIN photo_faces pf ON p.id = pf.person_id
+        GROUP BY p.id
+        ORDER BY photo_count DESC
     """)
     people = cur.fetchall()
 
@@ -487,12 +801,30 @@ def list_people(conn: sqlite3.Connection, name_people: bool = False, allow_renam
 
     print(f"\n=== Known People: {len(people)} ===\n")
 
-    for person_id, name, sample_photo, encoding_blob, created_at in people:
-        print(f"{name or '(unnamed)'}: id={person_id}")
-        print(f"  Sample: \"{sample_photo}\"")
+    for person_id, name, encoding_blob, created_at, photo_count in people:
+        # Find sample photo via hash join
+        sample_photo = None
+        cur2 = conn.execute("""
+            SELECT p.path FROM photo_faces pf
+            JOIN photos p ON pf.photo_hash = p.hash
+            WHERE pf.person_id = ? AND p.path IS NOT NULL
+            LIMIT 10
+        """, (person_id,))
+        for row in cur2.fetchall():
+            if row[0] and Path(row[0]).exists():
+                sample_photo = row[0]
+                break
+
+        print(f"{name or '(unnamed)'}: {photo_count} photos (id={person_id})")
+        if sample_photo:
+            print(f"  Sample: \"{sample_photo}\"")
 
         # Only prompt for unnamed, or all if allow_rename
         if name_people and (not name or allow_rename):
+            if not sample_photo or not Path(sample_photo).exists():
+                print("  (no valid sample photo found)")
+                continue
+
             # Find and crop the face from sample photo
             try:
                 stored_enc = pickle.loads(encoding_blob) if encoding_blob else None
@@ -508,6 +840,10 @@ def list_people(conn: sqlite3.Connection, name_people: bool = False, allow_renam
                     if distances[best_idx] < 0.6:
                         face_loc = locations[best_idx]
 
+                # Always open full photo for context
+                subprocess.Popen(["xdg-open", sample_photo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Also open cropped face if found
                 if face_loc:
                     top, right, bottom, left = face_loc
                     padding = int((bottom - top) * 0.3)
@@ -523,17 +859,25 @@ def list_people(conn: sqlite3.Connection, name_people: bool = False, allow_renam
                     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
                         face_img.save(tmp.name)
                         subprocess.Popen(["xdg-open", tmp.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    # Fallback to full photo
-                    subprocess.Popen(["xdg-open", sample_photo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
                 subprocess.Popen(["xdg-open", sample_photo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+            import readline
+            def prefill_input(prompt: str, prefill: str = "") -> str:
+                def hook():
+                    readline.insert_text(prefill)
+                    readline.redisplay()
+                readline.set_startup_hook(hook)
+                try:
+                    return input(prompt).strip()
+                finally:
+                    readline.set_startup_hook()
+
             if name:
-                new_name = input(f"  Rename \"{name}\" (or Enter to keep): ").strip()
+                new_name = prefill_input("  Name: ", name)
             else:
                 new_name = input("  Enter name (or Enter to skip): ").strip()
-            if new_name:
+            if new_name and new_name != name:
                 conn.execute("UPDATE people SET name = ? WHERE id = ?", (new_name, person_id))
                 conn.commit()
                 print(f"  ✓ Saved as \"{new_name}\"")
@@ -602,7 +946,7 @@ Respond with ONLY one of these exact words:
         result = subprocess.run(
             ["curl", "-s", "http://localhost:11434/api/generate", "-d", "@-"],
             input=json.dumps(payload),
-            capture_output=True, text=True, timeout=60
+            capture_output=True, text=True, timeout=300
         )
 
         if result.returncode != 0:
@@ -761,30 +1105,137 @@ def fix_orientation(path: Path) -> bool:
 
 
 def get_people_in_photo(conn: sqlite3.Connection, photo_path: str) -> list[str]:
-    """Get names of people in a photo."""
-    # Try by path first
-    cur = conn.execute("""
-        SELECT DISTINCT p.name FROM photo_faces pf
-        JOIN people p ON pf.person_id = p.id
-        WHERE pf.photo_path = ? AND p.name IS NOT NULL AND p.name != ''
-        ORDER BY p.name
-    """, (photo_path,))
-    names = [row[0] for row in cur.fetchall()]
-    if names:
-        return names
-
-    # Fallback to hash lookup
+    """Get names of people in a photo. Skips people named 'i' (ignore marker)."""
+    # Look up by hash (canonical way)
     try:
         file_hash = compute_hash(Path(photo_path))
         cur = conn.execute("""
             SELECT DISTINCT p.name FROM photo_faces pf
             JOIN people p ON pf.person_id = p.id
-            WHERE pf.photo_hash = ? AND p.name IS NOT NULL AND p.name != ''
+            WHERE pf.photo_hash = ? AND p.name IS NOT NULL AND p.name != '' AND LOWER(p.name) != 'i'
             ORDER BY p.name
         """, (file_hash,))
         return [row[0] for row in cur.fetchall()]
     except Exception:
         return []
+
+
+def fix_file_dates(directory: Path, dry_run: bool = False):
+    """Update file mtime to match EXIF date."""
+    import os
+
+    photos = find_photos(directory)
+    print(f"Checking {len(photos)} files for EXIF dates...")
+
+    fixed = 0
+    no_exif = 0
+    already_correct = 0
+    skipped_invalid = 0
+
+    now = datetime.now()
+    min_valid_date = datetime(1990, 1, 1)  # Photos before 1990 are suspicious
+
+    for i, path in enumerate(photos, 1):
+        if i % 100 == 0:
+            print(f"  Processed {i}/{len(photos)}...")
+
+        exif_dt = get_media_datetime(path)
+        if not exif_dt:
+            no_exif += 1
+            continue
+
+        # Sanity checks
+        if exif_dt > now:
+            print(f"  Skipping \"{path}\": EXIF date in future ({exif_dt})")
+            skipped_invalid += 1
+            continue
+        if exif_dt < min_valid_date:
+            print(f"  Skipping \"{path}\": EXIF date too old ({exif_dt})")
+            skipped_invalid += 1
+            continue
+        # Skip placeholder dates (camera defaults when date not set)
+        if exif_dt.hour == 0 and exif_dt.minute == 0 and exif_dt.second == 0 and exif_dt.day == 1:
+            skipped_invalid += 1
+            continue
+
+        # Get current mtime
+        current_mtime = datetime.fromtimestamp(path.stat().st_mtime)
+
+        # Check if already matches (within 1 second)
+        if abs((current_mtime - exif_dt).total_seconds()) < 1:
+            already_correct += 1
+            continue
+
+        if dry_run:
+            print(f"Would fix: \"{path}\" ({current_mtime} -> {exif_dt})")
+        else:
+            timestamp = exif_dt.timestamp()
+            os.utime(path, (timestamp, timestamp))  # Set both atime and mtime
+            print(f"Fixed: \"{path}\" -> {exif_dt}")
+        fixed += 1
+
+    print(f"\n{'Would fix' if dry_run else 'Fixed'} {fixed} files")
+    print(f"  Already correct: {already_correct}")
+    print(f"  No EXIF date: {no_exif}")
+    if skipped_invalid:
+        print(f"  Skipped (invalid date): {skipped_invalid}")
+
+
+def organize_by_year(directory: Path, dry_run: bool = False):
+    """Organize photos into folders by year based on EXIF date."""
+    import shutil
+
+    photos = find_photos(directory)
+    output_dir = OUTPUT_DIR
+
+    print(f"Scanning {len(photos)} files for dates...")
+    moved = 0
+    no_date = 0
+    used_mtime = 0
+
+    for i, path in enumerate(photos, 1):
+        if i % 100 == 0:
+            print(f"  Processed {i}/{len(photos)}...")
+
+        exif_date = get_exif_date(path)
+        if not exif_date:
+            # Fall back to mtime if it looks like an old date (before 2020)
+            mtime = path.stat().st_mtime
+            mtime_date = datetime.fromtimestamp(mtime)
+            if mtime_date.year < 2020:
+                exif_date = mtime_date.strftime("%Y-%m-%d")
+                used_mtime += 1
+            else:
+                no_date += 1
+                continue
+
+        year = exif_date[:4]
+        target_dir = output_dir / year
+
+        # Normalize extension
+        ext = path.suffix.lower()
+        if ext == ".jpeg":
+            ext = ".jpg"
+
+        dst = target_dir / f"{path.stem}{ext}"
+
+        # Handle duplicate filenames
+        if dst.exists():
+            stem = dst.stem
+            j = 1
+            while dst.exists():
+                dst = target_dir / f"{stem}_{j}{ext}"
+                j += 1
+
+        if dry_run:
+            print(f"Would move: \"{path}\" -> \"{dst}\"")
+        else:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dst))
+            print(f"Moved: \"{path}\" -> \"{dst}\"")
+        moved += 1
+
+    print(f"\n{'Would move' if dry_run else 'Moved'} {moved} photos ({used_mtime} used mtime, {no_date} had no date)")
 
 
 def organize_by_events(conn: sqlite3.Connection, base_dir: Path, dry_run: bool = False):
@@ -815,7 +1266,7 @@ def organize_by_events(conn: sqlite3.Connection, base_dir: Path, dry_run: bool =
             "location_type": row[4]
         })
 
-    output_dir = base_dir / "Organized"
+    output_dir = OUTPUT_DIR
     moved = 0
 
     for date in sorted(by_date.keys()):
@@ -906,8 +1357,6 @@ def organize_by_events(conn: sqlite3.Connection, base_dir: Path, dry_run: bool =
                 shutil.move(str(src), str(dst))
                 # Update database with new path
                 conn.execute("UPDATE photos SET path = ? WHERE path = ?", (str(dst), str(src)))
-                # Update photo_faces with new path
-                conn.execute("UPDATE photo_faces SET photo_path = ? WHERE photo_path = ?", (str(dst), str(src)))
                 conn.commit()
                 print(f"Moved: \"{src}\" -> \"{dst}\"")
             moved += 1
@@ -1033,15 +1482,19 @@ def main():
     parser.add_argument("--stats", action="store_true", help="Show statistics only")
     parser.add_argument("--events", action="store_true", help="Cluster by date and suggest events")
     parser.add_argument("--organize", action="store_true", help="Move photos into event folders")
-    parser.add_argument("--duplicates", action="store_true", help="Find duplicate images")
-    parser.add_argument("--fix-orientation", action="store_true", help="Fix photo orientation from EXIF")
-    parser.add_argument("--detect-orientation", action="store_true", help="Detect and fix orientation using face detection")
-    parser.add_argument("--detect-orientation-llm", action="store_true", help="Detect and fix orientation using vision LLM")
-    parser.add_argument("--detect-orientation-ml", action="store_true", help="Detect and fix orientation using ResNet ML model")
-    parser.add_argument("--faces", action="store_true", help="Find and cluster faces")
-    parser.add_argument("--people", action="store_true", help="List/name known people (no re-scan)")
-    parser.add_argument("--name", action="store_true", help="Prompt to name (use with --faces or --people)")
-    parser.add_argument("--rename", action="store_true", help="Also allow renaming already-named people")
+    parser.add_argument("--organize-by-year", action="store_true", help="Move photos into year folders (no tagging needed)")
+    parser.add_argument("--move-duplicates", action="store_true", help="Move similar images to Duplicates folder (perceptual hash)")
+    parser.add_argument("--delete-exact-duplicates", action="store_true", help="Delete exact duplicates (SHA256, keeps shortest filename)")
+    parser.add_argument("--compute-phash", action="store_true", help="Compute perceptual hashes for images")
+    parser.add_argument("--compute-sha256", action="store_true", help="Compute SHA256 hashes for all files")
+    parser.add_argument("--delete-corrupted", action="store_true", help="Delete corrupted image files")
+    parser.add_argument("--fix-orientation-from-exif", action="store_true", help="Fix photo orientation from EXIF")
+    parser.add_argument("--fix-dates", action="store_true", help="Set file mtime from EXIF date")
+    parser.add_argument("--fix-orientation-llm", action="store_true", help="Fix orientation using vision LLM")
+    parser.add_argument("--fix-orientation-ml", action="store_true", help="Fix orientation using ResNet ML model")
+    parser.add_argument("--compute-faces", action="store_true", help="Find and cluster faces")
+    parser.add_argument("--name-people", action="store_true", help="Name/rename known people")
+    parser.add_argument("--name", action="store_true", help="Prompt to name (use with --compute-faces)")
     parser.add_argument("--limit", type=int, help="Process only N files")
     parser.add_argument("--min-age", type=int, default=300, help="Skip files modified within N seconds (default: 300)")
     parser.add_argument("--model", default=MODEL, help=f"Ollama model (default: {MODEL})")
@@ -1063,11 +1516,55 @@ def main():
         organize_by_events(conn, args.directory, args.dry_run)
         return
 
-    if args.duplicates:
-        find_duplicates(args.directory)
+    if args.organize_by_year:
+        organize_by_year(args.directory, args.dry_run)
         return
 
-    if args.fix_orientation:
+    if args.delete_exact_duplicates:
+        find_exact_duplicates(conn, args.directory, delete=True, dry_run=args.dry_run)
+        return
+
+    if args.move_duplicates:
+        compute_hashes(conn, args.directory)
+        find_duplicates(conn, args.directory, move=True, dry_run=args.dry_run)
+        return
+
+    if args.compute_phash:
+        compute_hashes(conn, args.directory)
+        return
+
+    if args.compute_sha256:
+        photos = find_photos(args.directory)
+        print(f"Computing SHA256 for {len(photos)} files...")
+        computed = 0
+        for i, path in enumerate(photos, 1):
+            if i % 100 == 0:
+                print(f"  Hashed {i}/{len(photos)}...")
+            cur = conn.execute("SELECT hash FROM photos WHERE path = ?", (str(path),))
+            row = cur.fetchone()
+            if row and row[0]:
+                continue
+            file_hash = compute_hash(path)
+            conn.execute("""
+                INSERT OR REPLACE INTO photos (path, hash, mtime)
+                VALUES (?, ?, ?)
+            """, (str(path), file_hash, path.stat().st_mtime))
+            computed += 1
+            if computed % 100 == 0:
+                conn.commit()
+        conn.commit()
+        print(f"Done. Computed {computed} new hashes.")
+        return
+
+    if args.delete_corrupted:
+        find_corrupted(args.directory, delete=True, dry_run=args.dry_run)
+        return
+
+    if args.fix_dates:
+        fix_file_dates(args.directory, args.dry_run)
+        return
+
+    if args.fix_orientation_from_exif:
         photos = find_photos(args.directory)
         image_exts = {".jpg", ".jpeg", ".png"}
         photos = [p for p in photos if p.suffix.lower() in image_exts]
@@ -1093,35 +1590,7 @@ def main():
         print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos")
         return
 
-    if args.detect_orientation:
-        photos = find_photos(args.directory)
-        image_exts = {".jpg", ".jpeg", ".png"}
-        photos = [p for p in photos if p.suffix.lower() in image_exts]
-        if args.limit:
-            photos = photos[:args.limit]
-        print(f"Detecting orientation in {len(photos)} images using face detection...")
-        fixed = 0
-        no_faces = 0
-        for i, path in enumerate(photos, 1):
-            if i % 10 == 0:
-                print(f"  Processed {i}/{len(photos)}...")
-            rotation = detect_orientation_from_faces(path)
-            if rotation is None:
-                no_faces += 1
-                continue
-            if rotation == 0:
-                continue  # Already correct
-            if args.dry_run:
-                print(f"Would rotate {rotation}°: \"{path}\"")
-                fixed += 1
-            else:
-                if rotate_image(path, rotation):
-                    print(f"Rotated {rotation}°: \"{path}\"")
-                    fixed += 1
-        print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos ({no_faces} had no detectable faces)")
-        return
-
-    if args.detect_orientation_llm:
+    if args.fix_orientation_llm:
         photos = find_photos(args.directory)
         image_exts = {".jpg", ".jpeg", ".png"}
         photos = [p for p in photos if p.suffix.lower() in image_exts]
@@ -1148,7 +1617,7 @@ def main():
         print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos")
         return
 
-    if args.detect_orientation_ml:
+    if args.fix_orientation_ml:
         photos = find_photos(args.directory)
         image_exts = {".jpg", ".jpeg", ".png"}
         photos = [p for p in photos if p.suffix.lower() in image_exts]
@@ -1175,11 +1644,11 @@ def main():
         print(f"\n{'Would fix' if args.dry_run else 'Fixed'} {fixed} photos")
         return
 
-    if args.people:
-        list_people(conn, args.name, args.rename)
+    if args.name_people:
+        list_people(conn, name_people=True, allow_rename=True)
         return
 
-    if args.faces:
+    if args.compute_faces:
         find_faces(conn, args.directory, args.name)
         return
 
