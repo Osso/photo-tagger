@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --project /home/osso/Projects/photo-tagger --quiet python3 -u
+#!/usr/bin/env -S uv run --project /syncthing/Sync/Projects/apps/photo-tagger --quiet python3 -u
 """
 Photo tagger using local vision LLM (ollama).
 Extracts tags, dates, and descriptions for photo organization.
@@ -24,6 +24,8 @@ import base64
 from pathlib import Path
 from datetime import datetime
 import argparse
+import pillow_heif
+pillow_heif.register_heif_opener()  # Enable HEIC support in Pillow
 
 DB_PATH = Path.home() / ".cache" / "photo-tagger" / "photos.db"
 OUTPUT_DIR = Path("/syncthing/Pictures/Organized")
@@ -605,7 +607,7 @@ def find_duplicates(conn: sqlite3.Connection, directory: Path, threshold: int = 
         print(f"\n{'Would move' if dry_run else 'Moved'} {moved} duplicates to {DUPLICATES_DIR}")
 
 
-def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = False):
+def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = False, limit: int = None):
     """Extract and cluster faces from photos."""
     import face_recognition
     import pickle
@@ -620,6 +622,9 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
     cur = conn.execute("SELECT path FROM photos WHERE faces_scanned = 1")
     scanned = {row[0] for row in cur.fetchall()}
     photos = [p for p in photos if str(p) not in scanned]
+
+    if limit:
+        photos = photos[:limit]
 
     # Load existing known people
     known_people = []
@@ -657,7 +662,10 @@ def find_faces(conn: sqlite3.Connection, directory: Path, name_faces: bool = Fal
         except Exception as e:
             print(f"  ✗ \"{path}\": {e}")
         # Mark photo as scanned for faces
-        conn.execute("INSERT OR REPLACE INTO photos (path, faces_scanned) VALUES (?, 1)", (str(path),))
+        conn.execute("""
+            INSERT INTO photos (path, faces_scanned) VALUES (?, 1)
+            ON CONFLICT(path) DO UPDATE SET faces_scanned = 1
+        """, (str(path),))
         if i % 100 == 0:
             conn.commit()
     conn.commit()
@@ -1707,7 +1715,7 @@ def main():
         return
 
     if args.compute_faces:
-        find_faces(conn, args.directory, args.name)
+        find_faces(conn, args.directory, args.name, args.limit)
         return
 
     if args.compute_tags:
